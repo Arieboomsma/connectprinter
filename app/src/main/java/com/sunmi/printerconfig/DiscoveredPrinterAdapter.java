@@ -1,29 +1,24 @@
 package com.sunmi.printerconfig;
 
-import android.Manifest;
-import android.bluetooth.BluetoothDevice;
-import android.content.pm.PackageManager;
-import android.os.Build;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
-import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.List;
 
-public class BluetoothDeviceAdapter extends RecyclerView.Adapter<BluetoothDeviceAdapter.ViewHolder> {
-    private final List<BluetoothDevice> devices;
+public class DiscoveredPrinterAdapter extends RecyclerView.Adapter<DiscoveredPrinterAdapter.ViewHolder> {
+    private final List<DiscoveredPrinter> devices;
     private final OnDeviceClickListener listener;
 
     public interface OnDeviceClickListener {
-        void onDeviceClick(BluetoothDevice device);
+        void onDeviceClick(DiscoveredPrinter device);
     }
 
-    public BluetoothDeviceAdapter(List<BluetoothDevice> devices, OnDeviceClickListener listener) {
+    public DiscoveredPrinterAdapter(List<DiscoveredPrinter> devices, OnDeviceClickListener listener) {
         this.devices = devices;
         this.listener = listener;
     }
@@ -38,24 +33,18 @@ public class BluetoothDeviceAdapter extends RecyclerView.Adapter<BluetoothDevice
 
     @Override
     public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
-        BluetoothDevice device = devices.get(position);
-        boolean hasPermission = true;
+        DiscoveredPrinter device = devices.get(position);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            hasPermission = ContextCompat.checkSelfPermission(holder.itemView.getContext(),
-                Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+        String baseName = device.getName().isEmpty()
+            ? holder.itemView.getContext().getString(R.string.unknown_device)
+            : device.getName();
+
+        if (PrinterDeviceClassifier.isLikelySunmi(device.getName())) {
+            baseName = baseName + " \u2022 " + holder.itemView.getContext().getString(R.string.likely_sunmi);
         }
 
-        if (hasPermission) {
-            String name = device.getName();
-            String address = device.getAddress();
-            holder.deviceName.setText(name != null ? name : "Unknown Device");
-            holder.deviceAddress.setText(address);
-        } else {
-            holder.deviceName.setText("Permission Required");
-            holder.deviceAddress.setText("");
-        }
-
+        holder.deviceName.setText(baseName);
+        holder.deviceAddress.setText(device.getAddress());
         holder.itemView.setOnClickListener(v -> listener.onDeviceClick(device));
     }
 
@@ -65,8 +54,8 @@ public class BluetoothDeviceAdapter extends RecyclerView.Adapter<BluetoothDevice
     }
 
     static class ViewHolder extends RecyclerView.ViewHolder {
-        TextView deviceName;
-        TextView deviceAddress;
+        private final TextView deviceName;
+        private final TextView deviceAddress;
 
         ViewHolder(View itemView) {
             super(itemView);

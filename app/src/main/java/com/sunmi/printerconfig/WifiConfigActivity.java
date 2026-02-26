@@ -1,215 +1,373 @@
 package com.sunmi.printerconfig;
 
-import android.Manifest;
 import android.bluetooth.BluetoothDevice;
-import android.content.Context;
-import android.content.pm.PackageManager;
-import android.net.wifi.WifiConfiguration;
-import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
 
+import com.sunmi.cloudprinter.bean.PrinterDevice;
+import com.sunmi.cloudprinter.bean.Router;
+import com.sunmi.cloudprinter.presenter.SunmiPrinterClient;
+
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
-public class WifiConfigActivity extends AppCompatActivity {
-    private static final int PERMISSION_REQUEST_CODE = 3;
+public class WifiConfigActivity extends AppCompatActivity implements SunmiPrinterClient.IPrinterClient {
+    private static final int WIFI_CONFIG_TIMEOUT_MS = 25_000;
 
-    private BluetoothDevice device;
+    private String printerAddress;
+    private String printerName;
+
     private TextView printerNameText;
     private Spinner wifiSpinner;
     private EditText passwordInput;
+    private EditText manualSsidInput;
+    private LinearLayout manualSsidContainer;
     private Button configureButton;
     private ProgressBar progressBar;
     private TextView statusText;
-    private WifiManager wifiManager;
-    private PrinterConfigHelper printerHelper;
+
+    private SunmiPrinterClient sunmiPrinterClient;
+
+    private ArrayAdapter<String> wifiAdapter;
+    private final List<Router> availableRouters = new ArrayList<>();
+    private boolean waitingForWifiConfigResult = false;
+
+    private final Handler wifiConfigTimeoutHandler = new Handler(Looper.getMainLooper());
+    private final Runnable wifiConfigTimeoutRunnable = () -> {
+        if (waitingForWifiConfigResult) {
+            handleConfigurationFailure(getString(R.string.printer_wifi_config_timeout));
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_wifi_config);
 
-        device = getIntent().getParcelableExtra("device");
-        if (device == null) {
-            Toast.makeText(this, "Error: No device selected", Toast.LENGTH_SHORT).show();
+        printerAddress = getIntent().getStringExtra("device_address");
+        printerName = getIntent().getStringExtra("device_name");
+
+        if ((printerAddress == null || printerAddress.isEmpty()) || printerName == null) {
+            BluetoothDevice device = getIntent().getParcelableExtra("device");
+            if (device != null) {
+                printerAddress = safeGetDeviceAddress(device);
+                if (printerName == null || printerName.isEmpty()) {
+                    printerName = safeGetDeviceName(device);
+                }
+            }
+        }
+
+        if (printerAddress == null || printerAddress.isEmpty()) {
+            Toast.makeText(this, R.string.printer_address_unavailable, Toast.LENGTH_LONG).show();
             finish();
             return;
+        }
+
+        if (printerName == null || printerName.isEmpty()) {
+            printerName = getString(R.string.unknown_device);
         }
 
         printerNameText = findViewById(R.id.printerNameText);
         wifiSpinner = findViewById(R.id.wifiSpinner);
         passwordInput = findViewById(R.id.passwordInput);
+        manualSsidInput = findViewById(R.id.manualSsidInput);
+        manualSsidContainer = findViewById(R.id.manualSsidContainer);
         configureButton = findViewById(R.id.configureButton);
         progressBar = findViewById(R.id.progressBar);
         statusText = findViewById(R.id.statusText);
 
-        wifiManager = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        printerHelper = new PrinterConfigHelper(this);
+        sunmiPrinterClient = new SunmiPrinterClient(
+            new ReceiverSafeContext(getApplicationContext()),
+            this
+        );
 
-        boolean hasPermission = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            hasPermission = ContextCompat.checkSelfPermission(this,
-                Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
-        }
+        printerNameText.setText(getString(R.string.connected_to, printerName));
 
-        if (hasPermission) {
-            String deviceName = device.getName();
-            printerNameText.setText(getString(R.string.connected_to, deviceName != null ? deviceName : "Unknown"));
-        }
-
-        loadWifiNetworks();
+        setupWifiSpinner();
 
         configureButton.setOnClickListener(v -> {
-            String selectedSsid = (String) wifiSpinner.getSelectedItem();
+            Router selectedRouter = resolveSelectedRouter();
+            String manualSsid = manualSsidInput.getText().toString().trim();
             String password = passwordInput.getText().toString();
 
-            if (selectedSsid == null || selectedSsid.isEmpty()) {
-                Toast.makeText(this, "Please select a Wi-Fi network", Toast.LENGTH_SHORT).show();
+            if (selectedRouter == null) {
+                if (manualSsid.isEmpty()) {
+                    Toast.makeText(this, R.string.select_or_enter_wifi_network, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                configurePrinter(buildManualRouter(manualSsid), password);
                 return;
             }
 
-            if (password.isEmpty()) {
-                Toast.makeText(this, "Please enter Wi-Fi password", Toast.LENGTH_SHORT).show();
+            if (selectedRouter.isHasPwd() && password.isEmpty()) {
+                Toast.makeText(this, R.string.enter_wifi_password, Toast.LENGTH_SHORT).show();
                 return;
             }
 
-            configurePrinter(selectedSsid, password);
+            configurePrinter(selectedRouter, password);
         });
     }
 
-    private void loadWifiNetworks() {
-        if (!checkWifiPermissions()) {
-            requestWifiPermissions();
-            return;
-        }
-
-        List<String> networkList = new ArrayList<>();
-
-        // Get configured networks (the tablet's saved networks)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            boolean hasLocationPermission = ContextCompat.checkSelfPermission(this,
-                Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-            boolean hasWifiStatePermission = ContextCompat.checkSelfPermission(this,
-                Manifest.permission.ACCESS_WIFI_STATE) == PackageManager.PERMISSION_GRANTED;
-
-            if (!hasLocationPermission) {
-                requestWifiPermissions();
-                return;
-            }
-
-            if (hasWifiStatePermission) {
-                try {
-                    List<WifiConfiguration> configs = wifiManager.getConfiguredNetworks();
-                    if (configs != null) {
-                        for (WifiConfiguration config : configs) {
-                            String ssid = config.SSID.replace("\"", "");
-                            if (!networkList.contains(ssid)) {
-                                networkList.add(ssid);
-                            }
-                        }
-                    }
-                } catch (SecurityException ignored) {
-                    // Fall back to manual network entry below.
-                }
-            }
-        }
-
-        // Add some common network detection
-        // Note: On Android 10+, scanning requires location and is limited
-        if (networkList.isEmpty()) {
-            // Add placeholder for manual entry if scanning fails
-            networkList.add("Enter manually below");
-        }
-
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
-            android.R.layout.simple_spinner_item, networkList);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        wifiSpinner.setAdapter(adapter);
-    }
-
-    private boolean checkWifiPermissions() {
-        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R) {
-            return true;
-        }
-        return ContextCompat.checkSelfPermission(this,
-            Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private void requestWifiPermissions() {
-        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R) {
-            loadWifiNetworks();
-            return;
-        }
-        ActivityCompat.requestPermissions(this,
-            new String[]{Manifest.permission.ACCESS_FINE_LOCATION}, PERMISSION_REQUEST_CODE);
-    }
-
-    private void configurePrinter(String ssid, String password) {
-        configureButton.setEnabled(false);
-        progressBar.setVisibility(View.VISIBLE);
-        statusText.setText(R.string.configuring);
-
-        // Run configuration in background thread
-        new Thread(() -> {
-            try {
-                boolean success = printerHelper.configurePrinterWifi(device, ssid, password);
-
-                runOnUiThread(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    configureButton.setEnabled(true);
-
-                    if (success) {
-                        statusText.setText(R.string.success);
-                        Toast.makeText(this, R.string.success, Toast.LENGTH_LONG).show();
-                        // Return to main activity after success
-                        finish();
-                    } else {
-                        statusText.setText(getString(R.string.error, "Configuration failed"));
-                        Toast.makeText(this, "Configuration failed. Please try again.",
-                            Toast.LENGTH_LONG).show();
-                    }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    configureButton.setEnabled(true);
-                    statusText.setText(getString(R.string.error, e.getMessage()));
-                    Toast.makeText(this, "Error: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            }
-        }).start();
+    @Override
+    protected void onStart() {
+        super.onStart();
+        loadNetworksFromPrinter();
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            boolean allGranted = true;
-            for (int result : grantResults) {
-                if (result != PackageManager.PERMISSION_GRANTED) {
-                    allGranted = false;
-                    break;
-                }
-            }
-            if (allGranted) {
-                loadWifiNetworks();
-            } else {
-                Toast.makeText(this, "Permissions required to scan Wi-Fi networks",
-                    Toast.LENGTH_SHORT).show();
+    protected void onDestroy() {
+        super.onDestroy();
+        waitingForWifiConfigResult = false;
+        wifiConfigTimeoutHandler.removeCallbacks(wifiConfigTimeoutRunnable);
+
+        if (sunmiPrinterClient != null && printerAddress != null && !printerAddress.isEmpty()) {
+            try {
+                sunmiPrinterClient.disconnect(printerAddress);
+            } catch (Throwable ignored) {
             }
         }
+    }
+
+    private String safeGetDeviceAddress(BluetoothDevice device) {
+        try {
+            return device.getAddress() == null ? "" : device.getAddress();
+        } catch (SecurityException e) {
+            return "";
+        }
+    }
+
+    private String safeGetDeviceName(BluetoothDevice device) {
+        try {
+            return device.getName() == null ? getString(R.string.unknown_device) : device.getName();
+        } catch (SecurityException e) {
+            return getString(R.string.unknown_device);
+        }
+    }
+
+    private void setupWifiSpinner() {
+        wifiAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new ArrayList<>());
+        wifiAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        wifiSpinner.setAdapter(wifiAdapter);
+
+        wifiSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                boolean manualSelected = isManualEntrySelected(position);
+                manualSsidContainer.setVisibility(manualSelected ? View.VISIBLE : View.GONE);
+                if (!manualSelected) {
+                    manualSsidInput.setText("");
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+                manualSsidContainer.setVisibility(View.GONE);
+            }
+        });
+
+        updateWifiSpinner();
+    }
+
+    private Router resolveSelectedRouter() {
+        int selectedPosition = wifiSpinner.getSelectedItemPosition();
+
+        if (selectedPosition < 0 || selectedPosition >= availableRouters.size()) {
+            return null;
+        }
+
+        if (isManualEntrySelected(selectedPosition)) {
+            return null;
+        }
+
+        return availableRouters.get(selectedPosition);
+    }
+
+    private boolean isManualEntrySelected(int position) {
+        return wifiAdapter != null && position == wifiAdapter.getCount() - 1;
+    }
+
+    private void updateWifiSpinner() {
+        List<String> options = new ArrayList<>();
+        for (Router router : availableRouters) {
+            options.add(getRouterDisplayName(router));
+        }
+        options.add(getString(R.string.manual_entry_option));
+
+        wifiAdapter.clear();
+        wifiAdapter.addAll(options);
+        wifiAdapter.notifyDataSetChanged();
+
+        if (!availableRouters.isEmpty()) {
+            wifiSpinner.setSelection(0);
+            manualSsidContainer.setVisibility(View.GONE);
+            configureButton.setEnabled(true);
+        } else {
+            wifiSpinner.setSelection(wifiAdapter.getCount() - 1);
+            manualSsidContainer.setVisibility(View.VISIBLE);
+            configureButton.setEnabled(true);
+        }
+    }
+
+    private String getRouterDisplayName(Router router) {
+        String name = router.getName();
+        if (name != null && !name.trim().isEmpty()) {
+            return name.trim();
+        }
+
+        byte[] essid = router.getEssid();
+        if (essid == null || essid.length == 0) {
+            return getString(R.string.unknown_device);
+        }
+
+        return new String(essid, StandardCharsets.UTF_8).trim();
+    }
+
+    private Router buildManualRouter(String ssid) {
+        Router router = new Router();
+        router.setName(ssid);
+        router.setEssid(ssid.getBytes(StandardCharsets.UTF_8));
+        router.setHasPwd(true);
+        return router;
+    }
+
+    private void loadNetworksFromPrinter() {
+        configureButton.setEnabled(false);
+        progressBar.setVisibility(View.VISIBLE);
+        statusText.setText(R.string.printer_wifi_scanning);
+
+        availableRouters.clear();
+        updateWifiSpinner();
+
+        try {
+            sunmiPrinterClient.getPrinterWifiList(printerAddress);
+        } catch (Throwable t) {
+            progressBar.setVisibility(View.GONE);
+            statusText.setText(R.string.printer_wifi_scan_failed);
+            configureButton.setEnabled(true);
+        }
+    }
+
+    private void configurePrinter(Router router, String password) {
+        waitingForWifiConfigResult = true;
+        wifiConfigTimeoutHandler.removeCallbacks(wifiConfigTimeoutRunnable);
+        wifiConfigTimeoutHandler.postDelayed(wifiConfigTimeoutRunnable, WIFI_CONFIG_TIMEOUT_MS);
+
+        configureButton.setEnabled(false);
+        progressBar.setVisibility(View.VISIBLE);
+        statusText.setText(R.string.sending_wifi_to_printer);
+
+        try {
+            sunmiPrinterClient.setPrinterWifi(printerAddress, router.getEssid(), password == null ? "" : password);
+        } catch (Throwable t) {
+            handleConfigurationFailure(getString(R.string.wifi_push_failed_try_24g));
+        }
+    }
+
+    private void handleConfigurationSuccess() {
+        waitingForWifiConfigResult = false;
+        wifiConfigTimeoutHandler.removeCallbacks(wifiConfigTimeoutRunnable);
+
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            configureButton.setEnabled(true);
+            statusText.setText(R.string.success);
+            Toast.makeText(this, R.string.success, Toast.LENGTH_LONG).show();
+            finish();
+        });
+    }
+
+    private void handleConfigurationFailure(String message) {
+        waitingForWifiConfigResult = false;
+        wifiConfigTimeoutHandler.removeCallbacks(wifiConfigTimeoutRunnable);
+
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            configureButton.setEnabled(true);
+            statusText.setText(getString(R.string.error, message));
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    @Override
+    public void onPrinterFount(PrinterDevice printerDevice) {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void routerFound(Router router) {
+        runOnUiThread(() -> {
+            availableRouters.add(router);
+            updateWifiSpinner();
+        });
+    }
+
+    @Override
+    public void onGetWifiListFinish() {
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            configureButton.setEnabled(true);
+
+            if (availableRouters.isEmpty()) {
+                statusText.setText(R.string.printer_wifi_no_networks_found);
+                manualSsidContainer.setVisibility(View.VISIBLE);
+            } else {
+                statusText.setText(getString(R.string.wifi_networks_found, availableRouters.size()));
+            }
+        });
+    }
+
+    @Override
+    public void onGetWifiListFail() {
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            configureButton.setEnabled(true);
+            statusText.setText(R.string.printer_wifi_scan_failed);
+            manualSsidContainer.setVisibility(View.VISIBLE);
+        });
+    }
+
+    @Override
+    public void onSetWifiSuccess() {
+        runOnUiThread(() -> statusText.setText(R.string.configuring));
+    }
+
+    @Override
+    public void wifiConfigSuccess() {
+        handleConfigurationSuccess();
+    }
+
+    @Override
+    public void onWifiConfigFail() {
+        handleConfigurationFailure(getString(R.string.wifi_push_failed_try_24g));
+    }
+
+    @Override
+    public void sendDataFail(int code, String msg) {
+        String failureMessage = getString(R.string.wifi_push_error_with_code, code, msg == null ? "Unknown" : msg);
+        handleConfigurationFailure(failureMessage);
+    }
+
+    @Override
+    public void getSnRequestSuccess() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void onSnReceived(String sn) {
+        // Not used in this activity.
     }
 }

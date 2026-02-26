@@ -2,14 +2,12 @@ package com.sunmi.printerconfig;
 
 import android.Manifest;
 import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
-import android.content.BroadcastReceiver;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.widget.Button;
 import android.widget.ProgressBar;
@@ -22,49 +20,53 @@ import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
-import java.util.ArrayList;
-import java.util.List;
+import com.sunmi.cloudprinter.bean.PrinterDevice;
+import com.sunmi.cloudprinter.bean.Router;
+import com.sunmi.cloudprinter.presenter.SunmiPrinterClient;
 
-public class MainActivity extends AppCompatActivity {
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+public class MainActivity extends AppCompatActivity implements SunmiPrinterClient.IPrinterClient {
     private static final int PERMISSION_REQUEST_CODE = 1;
     private static final int REQUEST_ENABLE_BT = 2;
+    private static final int PRINTER_SCAN_TIMEOUT_MS = 12_000;
+    private static final int PRINTER_CONNECTION_TIMEOUT_MS = 10_000;
 
     private BluetoothAdapter bluetoothAdapter;
     private Button scanButton;
     private ProgressBar progressBar;
     private TextView statusText;
     private RecyclerView devicesRecyclerView;
-    private BluetoothDeviceAdapter deviceAdapter;
-    private List<BluetoothDevice> deviceList;
+    private DiscoveredPrinterAdapter deviceAdapter;
+    private final List<DiscoveredPrinter> deviceList = new ArrayList<>();
+    private final Set<String> discoveredAddresses = new HashSet<>();
 
-    private final BroadcastReceiver bluetoothReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            String action = intent.getAction();
-            if (BluetoothDevice.ACTION_FOUND.equals(action)) {
-                BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-                if (device != null && checkBluetoothPermission()) {
-                    String deviceName = device.getName();
-                    // Filter for Sunmi printers
-                    if (deviceName != null && (deviceName.startsWith("NT311") ||
-                        deviceName.contains("CloudPrinter") ||
-                        deviceName.contains("SUNMI"))) {
-                        if (!deviceList.contains(device)) {
-                            deviceList.add(device);
-                            deviceAdapter.notifyDataSetChanged();
-                        }
-                    }
-                }
-            } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
-                progressBar.setVisibility(View.GONE);
-                scanButton.setEnabled(true);
-                scanButton.setText(R.string.scan_bluetooth);
-                if (deviceList.isEmpty()) {
-                    statusText.setText(R.string.no_devices_found);
-                } else {
-                    statusText.setText("");
-                }
-            }
+    private SunmiPrinterClient sunmiPrinterClient;
+    private final Handler scanTimeoutHandler = new Handler(Looper.getMainLooper());
+    private final Handler connectionTimeoutHandler = new Handler(Looper.getMainLooper());
+
+    private String pendingPrinterAddress;
+    private String pendingPrinterName;
+    private boolean scanInProgress = false;
+    private boolean waitingForPrinterConnection = false;
+
+    private final Runnable scanTimeoutRunnable = () -> {
+        if (!scanInProgress || waitingForPrinterConnection) {
+            return;
+        }
+
+        stopPrinterScan(true);
+        if (deviceList.isEmpty()) {
+            statusText.setText(R.string.no_compatible_printers_found);
+        }
+    };
+
+    private final Runnable connectionTimeoutRunnable = () -> {
+        if (waitingForPrinterConnection) {
+            handlePrinterConnectionFailure(getString(R.string.printer_connection_timeout));
         }
     };
 
@@ -78,9 +80,7 @@ public class MainActivity extends AppCompatActivity {
         statusText = findViewById(R.id.statusText);
         devicesRecyclerView = findViewById(R.id.devicesRecyclerView);
 
-        deviceList = new ArrayList<>();
-        deviceAdapter = new BluetoothDeviceAdapter(deviceList, this::onDeviceClick);
-
+        deviceAdapter = new DiscoveredPrinterAdapter(deviceList, this::onDeviceClick);
         devicesRecyclerView.setLayoutManager(new LinearLayoutManager(this));
         devicesRecyclerView.setAdapter(deviceAdapter);
 
@@ -91,6 +91,11 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        sunmiPrinterClient = new SunmiPrinterClient(
+            new ReceiverSafeContext(getApplicationContext()),
+            this
+        );
+
         scanButton.setOnClickListener(v -> {
             if (checkPermissions()) {
                 startBluetoothScan();
@@ -98,22 +103,16 @@ public class MainActivity extends AppCompatActivity {
                 requestPermissions();
             }
         });
-
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(BluetoothDevice.ACTION_FOUND);
-        filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
-        registerReceiver(bluetoothReceiver, filter);
     }
 
     private boolean checkPermissions() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-                   ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
-        } else {
-            return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED &&
-                   ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED &&
-                   ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+            return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
         }
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH) == PackageManager.PERMISSION_GRANTED
+            && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADMIN) == PackageManager.PERMISSION_GRANTED
+            && ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void requestPermissions() {
@@ -122,58 +121,197 @@ public class MainActivity extends AppCompatActivity {
                 new String[]{
                     Manifest.permission.BLUETOOTH_SCAN,
                     Manifest.permission.BLUETOOTH_CONNECT
-                }, PERMISSION_REQUEST_CODE);
-        } else {
-            ActivityCompat.requestPermissions(this,
-                new String[]{
-                    Manifest.permission.BLUETOOTH,
-                    Manifest.permission.BLUETOOTH_ADMIN,
-                    Manifest.permission.ACCESS_FINE_LOCATION
-                }, PERMISSION_REQUEST_CODE);
+                },
+                PERMISSION_REQUEST_CODE);
+            return;
         }
-    }
 
-    private boolean checkBluetoothPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            return ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
-        }
-        return true;
+        ActivityCompat.requestPermissions(this,
+            new String[]{
+                Manifest.permission.BLUETOOTH,
+                Manifest.permission.BLUETOOTH_ADMIN,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            },
+            PERMISSION_REQUEST_CODE);
     }
 
     private void startBluetoothScan() {
         if (!bluetoothAdapter.isEnabled()) {
             Intent enableBtIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
-            if (checkBluetoothPermission()) {
-                startActivityForResult(enableBtIntent, REQUEST_ENABLE_BT);
-            }
+            startActivityForResult(enableBtIntent, REQUEST_ENABLE_BT);
             return;
         }
 
+        waitingForPrinterConnection = false;
+        stopPrinterScan(false);
+
+        scanInProgress = true;
+        scanTimeoutHandler.removeCallbacks(scanTimeoutRunnable);
+        connectionTimeoutHandler.removeCallbacks(connectionTimeoutRunnable);
+
+        discoveredAddresses.clear();
         deviceList.clear();
         deviceAdapter.notifyDataSetChanged();
         statusText.setText(R.string.scanning);
-
-        if (checkBluetoothPermission() && bluetoothAdapter.isDiscovering()) {
-            bluetoothAdapter.cancelDiscovery();
-        }
 
         scanButton.setEnabled(false);
         scanButton.setText(R.string.scanning);
         progressBar.setVisibility(View.VISIBLE);
 
-        if (checkBluetoothPermission()) {
-            bluetoothAdapter.startDiscovery();
+        try {
+            sunmiPrinterClient.startScan();
+            scanTimeoutHandler.postDelayed(scanTimeoutRunnable, PRINTER_SCAN_TIMEOUT_MS);
+        } catch (Throwable t) {
+            stopPrinterScan(true);
+            statusText.setText(getString(R.string.error, getString(R.string.printer_scan_failed)));
         }
     }
 
-    private void onDeviceClick(BluetoothDevice device) {
-        if (checkBluetoothPermission() && bluetoothAdapter.isDiscovering()) {
-            bluetoothAdapter.cancelDiscovery();
+    private void stopPrinterScan(boolean resetUi) {
+        scanTimeoutHandler.removeCallbacks(scanTimeoutRunnable);
+        if (scanInProgress) {
+            scanInProgress = false;
+            try {
+                sunmiPrinterClient.stopScan();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (resetUi && !waitingForPrinterConnection) {
+            progressBar.setVisibility(View.GONE);
+            scanButton.setEnabled(true);
+            scanButton.setText(R.string.scan_bluetooth);
+        }
+    }
+
+    private void onDeviceClick(DiscoveredPrinter device) {
+        stopPrinterScan(false);
+
+        pendingPrinterAddress = device.getAddress();
+        pendingPrinterName = device.getName().isEmpty()
+            ? getString(R.string.unknown_device)
+            : device.getName();
+
+        if (pendingPrinterAddress.isEmpty()) {
+            Toast.makeText(this, R.string.printer_address_unavailable, Toast.LENGTH_LONG).show();
+            progressBar.setVisibility(View.GONE);
+            scanButton.setEnabled(true);
+            scanButton.setText(R.string.scan_bluetooth);
+            return;
         }
 
+        waitingForPrinterConnection = true;
+        progressBar.setVisibility(View.VISIBLE);
+        scanButton.setEnabled(false);
+        statusText.setText(R.string.connecting_to_printer);
+
+        connectionTimeoutHandler.removeCallbacks(connectionTimeoutRunnable);
+        connectionTimeoutHandler.postDelayed(connectionTimeoutRunnable, PRINTER_CONNECTION_TIMEOUT_MS);
+
+        try {
+            // Match the known stable flow: establish BLE session before Wi-Fi config screen.
+            sunmiPrinterClient.getPrinterSn(pendingPrinterAddress);
+        } catch (Throwable t) {
+            handlePrinterConnectionFailure(getString(R.string.printer_connection_failed));
+        }
+    }
+
+    private void openWifiConfigScreen() {
         Intent intent = new Intent(this, WifiConfigActivity.class);
-        intent.putExtra("device", device);
+        intent.putExtra("device_address", pendingPrinterAddress);
+        intent.putExtra("device_name", pendingPrinterName);
         startActivity(intent);
+    }
+
+    private void handlePrinterConnectionFailure(String message) {
+        waitingForPrinterConnection = false;
+        connectionTimeoutHandler.removeCallbacks(connectionTimeoutRunnable);
+
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            scanButton.setEnabled(true);
+            scanButton.setText(R.string.scan_bluetooth);
+            statusText.setText(getString(R.string.error, message));
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    @Override
+    public void onPrinterFount(PrinterDevice printerDevice) {
+        if (printerDevice == null) {
+            return;
+        }
+
+        String address = printerDevice.getAddress();
+        if (address == null || address.trim().isEmpty()) {
+            return;
+        }
+
+        String name = printerDevice.getName();
+        runOnUiThread(() -> {
+            if (!scanInProgress || !discoveredAddresses.add(address)) {
+                return;
+            }
+
+            deviceList.add(new DiscoveredPrinter(address, name));
+            deviceAdapter.notifyDataSetChanged();
+            statusText.setText(getString(R.string.printers_found, deviceList.size()));
+        });
+    }
+
+    @Override
+    public void routerFound(Router router) {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void onGetWifiListFinish() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void onGetWifiListFail() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void onSetWifiSuccess() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void wifiConfigSuccess() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void onWifiConfigFail() {
+        // Not used in this activity.
+    }
+
+    @Override
+    public void sendDataFail(int code, String msg) {
+        String failure = getString(R.string.wifi_push_error_with_code, code, msg == null ? "Unknown" : msg);
+        handlePrinterConnectionFailure(failure);
+    }
+
+    @Override
+    public void getSnRequestSuccess() {
+        // Wait for onSnReceived callback.
+    }
+
+    @Override
+    public void onSnReceived(String sn) {
+        stopPrinterScan(false);
+        waitingForPrinterConnection = false;
+        connectionTimeoutHandler.removeCallbacks(connectionTimeoutRunnable);
+
+        runOnUiThread(() -> {
+            progressBar.setVisibility(View.GONE);
+            scanButton.setEnabled(true);
+            scanButton.setText(R.string.scan_bluetooth);
+            statusText.setText("");
+            openWifiConfigScreen();
+        });
     }
 
     @Override
@@ -198,13 +336,15 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        try {
-            unregisterReceiver(bluetoothReceiver);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        if (bluetoothAdapter != null && checkBluetoothPermission() && bluetoothAdapter.isDiscovering()) {
-            bluetoothAdapter.cancelDiscovery();
+        stopPrinterScan(false);
+        scanTimeoutHandler.removeCallbacks(scanTimeoutRunnable);
+        connectionTimeoutHandler.removeCallbacks(connectionTimeoutRunnable);
+
+        if (sunmiPrinterClient != null && pendingPrinterAddress != null && !pendingPrinterAddress.isEmpty()) {
+            try {
+                sunmiPrinterClient.disconnect(pendingPrinterAddress);
+            } catch (Throwable ignored) {
+            }
         }
     }
 }
